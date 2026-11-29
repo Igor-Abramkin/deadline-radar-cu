@@ -33,3 +33,24 @@ export function formatTask(t, now) {
 }
 
 export const formatList = (tasks, now) => tasks.map((t) => formatTask(t, now)).join("\n\n");
+
+// The word only. 1 день, 2 дня, 5 дней, 11 дней, 21 день.
+function pluralForm(n, [one, few, many]) {
+  const abs = Math.abs(Math.trunc(n));
+  const tens = abs % 100;
+  const units = abs % 10;
+  if (tens >= 11 && tens <= 14) return many;
+  if (units === 1) return one;
+  return units >= 2 && units <= 4 ? few : many;
+}
+
+// Header of a REMIND_HOURS post. 24h stays "завтра"; two days and more
+// decline день/дня/дней, so 120h is "5 дней" and not "5 дня".
+export function reminderTitle(hours) {
+  if (hours >= 48) {
+    const days = Math.round(hours / 24);
+    return `📅 Через ${days} ${pluralForm(days, ["день", "дня", "дней"])} дедлайн`;
+  }
+  if (hours >= 24) return "⚠️ Дедлайн завтра";
+  return `🔥 Дедлайн через ${hours} ч`;
+}

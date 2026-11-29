@@ -68,3 +68,28 @@ test("chatid is owner-only", () => {
   assert.deepEqual(guardCommand(dm("/chatid", 1), new Map(), cfg), { command: "chatid", remove: false, run: false });
   assert.deepEqual(guardCommand({ ...group("/chatid", 7), userId: 42 }, new Map(), cfg), { command: "chatid", remove: true, run: true });
 });
+
+const other = (text, userId = 1) => ({ text, chatId: -200, chatType: "supergroup", threadId: 1, userId, now: 0 });
+
+test("deadlines, help and remind do nothing in a different group", () => {
+  assert.deepEqual(guardCommand(other("/deadlines"), new Map(), cfg), { command: "deadlines", remove: false, run: false });
+  assert.deepEqual(guardCommand(other("/help"), new Map(), cfg), { command: "help", remove: false, run: false });
+  assert.deepEqual(guardCommand(other("/start"), new Map(), cfg), { command: "start", remove: false, run: false });
+  assert.deepEqual(guardCommand(other("/remind on"), new Map(), cfg), { command: "remind", remove: false, run: false });
+  assert.deepEqual(guardCommand(other("/summary"), new Map(), cfg), { command: "summary", remove: false, run: false });
+  assert.deepEqual(guardCommand(other("/chatid", 42), new Map(), cfg), { command: "chatid", remove: false, run: true });
+  assert.deepEqual(guardCommand(other("/chatid"), new Map(), cfg), { command: "chatid", remove: false, run: false });
+});
+
+test("remind always runs, in the group and in a private chat", () => {
+  const last = new Map();
+  assert.deepEqual(guardCommand(group("/remind on", 7), last, cfg), { command: "remind", remove: true, run: true });
+  assert.deepEqual(guardCommand(group("/remind off", 7, 1), last, cfg), { command: "remind", remove: true, run: true });
+  assert.deepEqual(guardCommand(dm("/remind", 1), last, cfg), { command: "remind", remove: false, run: true });
+});
+
+test("with no configured group, commands still run", () => {
+  const open = { ...cfg, chatId: "" };
+  assert.equal(guardCommand(other("/deadlines"), new Map(), open).run, true);
+  assert.equal(guardCommand(other("/help"), new Map(), open).run, true);
+});

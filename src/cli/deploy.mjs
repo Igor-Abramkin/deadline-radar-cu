@@ -17,9 +17,11 @@ export const TARGETS = [
 const VOLUME_WHY = "Без него бот после перезапуска забудет, о чём уже писал,\n   и потеряет обновлённую сессию LMS.";
 const ONE_INSTANCE = "Бот с одним токеном может работать только в одном месте: локальную копию останови.";
 
-export function deployGuide(target, { repo, bot, publicUrl }) {
+export function deployGuide(target, { repo, bot, publicUrl, feedPath = "/" }) {
   const dir = "deadline-radar-cu";
   const host = publicUrl && new URL(publicUrl).host;
+  const localFeed = feedPath && feedPath !== "/" ? `http://localhost:3000${feedPath}` : "http://localhost:3000";
+  const secretPage = publicUrl && feedPath && feedPath !== "/" ? `${publicUrl}${feedPath}` : null;
   const dns = `DNS-запись A для ${host} должна указывать на сервер.`;
   // Outside a panel, something has to terminate HTTPS for the calendar domain.
   // Caddy runs as a service and renews the certificate by itself.
@@ -118,13 +120,20 @@ export function deployGuide(target, { repo, bot, publicUrl }) {
       "Бот работает, пока открыт терминал и компьютер не спит.",
       "Когда будешь готов перенести его на сервер, запусти",
       "bun run deploy: deploy.env уже готов.",
-      ...(host ? ["", `Календарь на этом компьютере доступен только локально: http://localhost:3000.`, `${publicUrl} заработает, когда бот переедет на сервер.`] : []),
+      ...(host
+        ? [
+            "",
+            `Календарь на этом компьютере доступен только локально: ${localFeed}.`,
+            `${secretPage ?? publicUrl} заработает, когда бот переедет на сервер.`,
+          ]
+        : []),
     ],
   };
   const lines = guides[target];
   if (target !== "local") {
     lines.push("", ONE_INSTANCE, "Серверу нужен доступ к api.telegram.org и my.centraluniversity.ru.");
   }
+  if (secretPage && target !== "local") lines.push("", `Секретная ссылка на календарь: ${secretPage}`);
   return lines.join("\n");
 }
 
@@ -151,8 +160,10 @@ if (import.meta.main) {
   const env = readFileSync("deploy.env", "utf8");
   const token = env.match(/^BOT_TOKEN=(.+)$/m)?.[1];
   const publicUrl = env.match(/^PUBLIC_URL=(.+)$/m)?.[1];
+  const feedToken = env.match(/^FEED_TOKEN=(.+)$/m)?.[1] ?? "";
+  const feedPath = feedToken ? `/${feedToken}/` : "/";
   const { Api } = await import("grammy");
   const bot = token ? await new Api(token).getMe().then((me) => me.username).catch(() => "your_bot") : "your_bot";
   p.intro(" Deadline Radar · запуск на сервере ");
-  if (await showDeployGuide({ repo: repoUrl(), bot, publicUrl })) p.outro("Готово. Проверить: отправь /deadlines в группе.");
+  if (await showDeployGuide({ repo: repoUrl(), bot, publicUrl, feedPath })) p.outro("Готово. Проверить: отправь /deadlines в группе.");
 }
