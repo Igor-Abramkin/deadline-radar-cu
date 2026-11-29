@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { Api, Bot, GrammyError, InputFile } from "grammy";
 import { autoRetry } from "@grammyjs/auto-retry";
@@ -6,7 +6,11 @@ import { SessionExpiredError, getMe, getTasks, setCookie } from "./lib/lms.mjs";
 import { loadState, saveState } from "./lib/store.mjs";
 import { diff } from "./lib/diff.mjs";
 import { guardCommand } from "./lib/guard.mjs";
-import { escape, formatDate, formatLeft, formatList, formatTask, formatTime } from "./lib/format.mjs";
+import { escape, formatDate, formatLeft, formatList, formatTask, formatTime, reminderTitle } from "./lib/format.mjs";
+import { editOutcome, refreshPinnedSummary } from "./lib/pinned.mjs";
+import { calendarRoute, feedPaths } from "./lib/feed.mjs";
+import { welcomeMessage } from "./lib/welcome.mjs";
+import { applyReminderAction, loadReminders, parseRemind, saveReminders } from "./lib/reminders.mjs";
 import { contestEvent, formatReminder, formatResult, winners } from "./lib/contest.mjs";
 import { screenshot } from "./lib/screenshot.mjs";
 import { deadlinesCalendar } from "./lib/ical.mjs";
@@ -31,7 +35,14 @@ const DATA_DIR = process.env.DATA_DIR || "data";
 const CONTEST_URL = process.env.CONTEST_URL;
 const CONTEST_REMIND_HOURS = (process.env.CONTEST_REMIND_HOURS || "72,48,24,12,3,1").split(",").map(Number);
 const PUBLIC_URL = process.env.PUBLIC_URL?.replace(/\/+$/, "");
-const FEED_URL = PUBLIC_URL && `${PUBLIC_URL}/deadlines.ics`;
+const FEED_TOKEN = process.env.FEED_TOKEN || "";
+const FEED_PATHS = feedPaths(FEED_TOKEN);
+// No token: the page is the bare origin, as before. With a token the link
+// itself is the secret, and /help is the place members see it.
+const FEED_URL = PUBLIC_URL && `${PUBLIC_URL}${FEED_PATHS.feed}`;
+const PAGE_URL = PUBLIC_URL && (FEED_TOKEN ? `${PUBLIC_URL}${FEED_PATHS.page}` : PUBLIC_URL);
+const WELCOME_TEXT = process.env.WELCOME_TEXT || "";
+const WELCOME_THREAD_ID = process.env.WELCOME_THREAD_ID || "";
 const SCHEDULE_TIME = process.env.SCHEDULE_TIME || "09:00";
 const SCHEDULE_DAYS = Number(process.env.SCHEDULE_DAYS || 7);
 const SCHEDULE_POLL_MINUTES = Number(process.env.SCHEDULE_POLL_MINUTES || 15);
@@ -39,6 +50,8 @@ const SCHEDULE_ORGANIZER = process.env.SCHEDULE_ORGANIZER ?? "timetable@centralu
 const SCHEDULE_EXCLUDE = process.env.SCHEDULE_EXCLUDE ? new RegExp(process.env.SCHEDULE_EXCLUDE, "i") : null;
 const SCHEDULE_SIGNUP = process.env.SCHEDULE_SIGNUP ? new RegExp(process.env.SCHEDULE_SIGNUP, "i") : null;
 const SUMMARY = Boolean(process.env.OPENROUTER_API_KEY && CHAT_ID);
+const REMIND_FILE = `${DATA_DIR}/reminders.json`;
+const dmReminders = loadReminders(REMIND_FILE);
 const SUMMARY_MODEL = process.env.SUMMARY_MODEL || "anthropic/claude-haiku-5.5";
 const SUMMARY_COOLDOWN_SEC = Number(process.env.SUMMARY_COOLDOWN_SEC || 10_800);
 
@@ -127,12 +140,6 @@ function writeAtomic(file, text) {
   renameSync(file + ".tmp", file);
 }
 
-function reminderTitle(hours) {
-  if (hours >= 48) return `📅 Через ${Math.round(hours / 24)} дня дедлайн`;
-  if (hours >= 24) return "⚠️ Дедлайн завтра";
-  return `🔥 Дедлайн через ${hours} ч`;
-}
-
 // The last poll's tasks, for inline answers, which can't wait for the LMS.
 let latestTasks = null;
 
@@ -168,12 +175,18 @@ async function tick() {
   for (const { task, from } of moved) {
     messages.push(`🔁 <b>Дедлайн перенесли</b> (было ${escape(formatDate(from))})\n\n${formatTask(task, now)}`);
   }
+  const dm = [];
   for (const [hours, list] of [...reminders].sort((a, b) => a[0] - b[0])) {
-    messages.push(`<b>${reminderTitle(hours)}</b>\n\n${formatList(list, now)}`);
+    const text = `<b>${reminderTitle(hours)}</b>\n\n${formatList(list, now)}`;
+    messages.push(text);
+    dm.push(text);
   }
 
   for (const text of messages) await send(CHAT_ID, text);
   saveState(state);
+  // Same REMIND_HOURS posts, privately, for people who asked with /remind on.
+  // After the save: a failed DM must not make the group post go out again.
+  for (const text of dm) await sendDmReminders(text);
   await refreshSummary(tasks, now);
   console.log(new Date().toISOString(), `tasks=${tasks.length} posted=${messages.length}`);
 }
@@ -196,26 +209,45 @@ async function pinSummary(messageId) {
   writeFileSync(PINNED_FILE, JSON.stringify({ messageId }));
 }
 
-// Resolves to false once the message is gone (deleted by someone), so the
-// caller stops editing it.
+const EDIT_OPTS = { parse_mode: "HTML", link_preview_options: { is_disabled: true } };
+
+// "ok" or "retry" keep the message. "replace" means Telegram will not edit it.
+async function editText(messageId, text) {
+  try {
+    await bot.api.editMessageText(CHAT_ID, messageId, text, EDIT_OPTS);
+    return "ok";
+  } catch (err) {
+    const reason = err.description ?? err.message;
+    const outcome = editOutcome(reason);
+    if (outcome !== "ok") console.error("edit failed:", reason);
+    return outcome;
+  }
+}
+
+// The schedule post uses a boolean: false means this message is done.
 function editMessage(messageId, text) {
-  return bot.api
-    .editMessageText(CHAT_ID, messageId, text, { parse_mode: "HTML", link_preview_options: { is_disabled: true } })
-    .then(() => true)
-    .catch((err) => {
-      const reason = err.description ?? err.message;
-      if (/not modified/.test(reason)) return true;
-      console.error("edit failed:", reason);
-      return !/not found|can't be edited/.test(reason);
-    });
+  return editText(messageId, text).then((outcome) => outcome !== "replace");
 }
 
 // Between /deadlines calls the pinned summary is rewritten in place after each
-// poll: fresh "time left", new tasks in, passed ones out.
+// poll: fresh "time left", new tasks in, passed ones out. Once the message is
+// too old to edit, a new one is pinned and the old one is removed, so the
+// topic does not keep a frozen list next to a fresh one.
 async function refreshSummary(tasks, now) {
   const messageId = pinnedId();
   if (!messageId) return;
-  if (!(await editMessage(messageId, renderList(tasks, now, true)))) rmSync(PINNED_FILE, { force: true });
+  await refreshPinnedSummary({
+    messageId,
+    text: renderList(tasks, now, true),
+    edit: editText,
+    post: async (body) => (await send(CHAT_ID, body)).message_id,
+    pin: async (id, previous) => {
+      await repin(id, previous);
+      writeFileSync(PINNED_FILE, JSON.stringify({ messageId: id }));
+    },
+    drop: (id) =>
+      bot.api.deleteMessage(CHAT_ID, id).catch((err) => console.error("delete stale summary failed:", err.description ?? err.message)),
+  });
 }
 
 // Drop the "bot pinned a message" service line the pin leaves in the topic.
@@ -626,14 +658,104 @@ async function requestSummary(ctx, arg) {
 
 bot.command("summary", (ctx) => requestSummary(ctx, ctx.match));
 
-// The "open the bot" button leads here.
+// /deadlines, /help and /remind in a private chat only for members of the
+// configured group. In any other group the guard already refused them.
+// With no CHAT_ID there is no group to check, so a private chat still works.
+async function acceptHere(ctx) {
+  if (String(ctx.chat.id) === CHAT_ID) return true;
+  if (ctx.chat.type !== "private") return false;
+  if (!CHAT_ID || (await isMemberCached(ctx.from.id))) return true;
+  await ctx.reply("Только для участников группы.").catch(() => {});
+  return false;
+}
+
+// A reply that belongs in the private chat. From the group, a person who
+// never opened the bot gets a button there for a minute, same as /summary,
+// and nothing stays in the topic.
+async function replyPrivate(ctx, text, { invite = false } = {}) {
+  if (ctx.chat.type === "private") {
+    await ctx.reply(text, HTML_TEXT);
+    return "sent";
+  }
+  try {
+    await direct.sendMessage(ctx.from.id, text, HTML_TEXT);
+    return "sent";
+  } catch (err) {
+    if (!(err instanceof GrammyError) || err.error_code !== 403) throw err;
+    if (!invite) return "unreachable";
+    const msg = await direct.sendMessage(
+      CHAT_ID,
+      `<a href="tg://user?id=${ctx.from.id}">${escape(ctx.from.first_name)}</a>, напоминания пришлю в личку, но сначала открой меня там: первым я написать не могу.`,
+      {
+        ...HTML_TEXT,
+        ...(ctx.msg.is_topic_message && { message_thread_id: ctx.msg.message_thread_id }),
+        reply_markup: { inline_keyboard: [[{ text: "Открыть бота", url: `https://t.me/${ctx.me.username}?start=remind` }]] },
+      },
+    );
+    setTimeout(() => direct.deleteMessage(CHAT_ID, msg.message_id).catch(() => {}), 60_000);
+    return "unreachable";
+  }
+}
+
+function remindStatusText(on) {
+  return on
+    ? "Напоминания о дедлайнах приходят в личку. Выключить: /remind off."
+    : "Напоминания в личку выключены. Включить: /remind on.";
+}
+
+function storeReminders(next) {
+  dmReminders.clear();
+  for (const userId of next) dmReminders.add(userId);
+  saveReminders(REMIND_FILE, dmReminders);
+}
+
+async function applyRemind(ctx, action) {
+  const inGroup = String(ctx.chat.id) === CHAT_ID;
+  if (!inGroup && ctx.chat.type !== "private") return;
+  if (!(await acceptHere(ctx))) return;
+  if (!action) {
+    await replyPrivate(ctx, "Формат: /remind on или /remind off.");
+    return;
+  }
+  const id = String(ctx.from.id);
+  if (action === "status") {
+    await replyPrivate(ctx, remindStatusText(dmReminders.has(id)));
+    return;
+  }
+  if (action === "off") {
+    storeReminders(applyReminderAction(dmReminders, id, "off"));
+    await replyPrivate(ctx, remindStatusText(false));
+    return;
+  }
+  // Saved only once a private chat exists. The Start button opts them in.
+  const delivery = await replyPrivate(ctx, remindStatusText(true), { invite: true });
+  if (delivery !== "sent") return;
+  storeReminders(applyReminderAction(dmReminders, id, "on"));
+}
+
+// Copies of the REMIND_HOURS posts. One blocked chat does not stop the rest.
+async function sendDmReminders(text) {
+  for (const id of [...dmReminders]) {
+    try {
+      await direct.sendMessage(id, text, HTML_TEXT);
+    } catch (err) {
+      console.error(new Date().toISOString(), `dm reminder ${id}:`, err.description ?? err.message);
+    }
+  }
+}
+
+bot.command("remind", (ctx) => applyRemind(ctx, parseRemind(ctx.match)));
+
+// The "open the bot" button leads here. `remind` opts in to private reminders.
 bot.command("start", (ctx, next) => {
+  if (ctx.chat.type === "private" && ctx.match.trim() === "remind") return applyRemind(ctx, "on");
   const asked = ctx.chat.type === "private" && ctx.match.match(/^summary(?:_(\w+))?$/);
   return SUMMARY && asked ? requestSummary(ctx, asked[1] ?? "") : next();
 });
 
-bot.command(["start", "help"], (ctx) =>
-  ctx.reply(
+bot.command(["start", "help"], async (ctx) => {
+  if (!(await acceptHere(ctx))) return;
+  return ctx.reply(
     [
       "Слежу за дедлайнами в LMS ЦУ и пишу сюда:",
       "• когда появляется новое задание,",
@@ -641,10 +763,11 @@ bot.command(["start", "help"], (ctx) =>
       "• если дедлайн перенесли.",
       "",
       `/deadlines — сводка на ${LIST_DAYS} дней. Пиши в любой теме: команда удалится, а сводка придёт сюда (не чаще раза в час).`,
+      "/remind on — те же напоминания в личку. /remind off — выключить.",
       ...(SCHEDULE_ICS_URL
         ? ["", `В теме расписания каждый день в ${SCHEDULE_TIME} пишу, какие сегодня пары, и сообщаю, если пару перенесли или отменили.`]
         : []),
-      ...(PUBLIC_URL ? ["", `Дедлайны в своём календаре: ${PUBLIC_URL}`] : []),
+      ...(PAGE_URL ? ["", `Дедлайны в своём календаре: ${PAGE_URL}`] : []),
       ...(SUMMARY
         ? [
             "",
@@ -655,10 +778,11 @@ bot.command(["start", "help"], (ctx) =>
       `В любом чате: @${ctx.me.username} — сводка дедлайнов${INLINE_MEDIA ? `, @${ctx.me.username} ссылка — видео или фото по ней` : ""}. Только для участников группы.`,
     ].join("\n"),
     { link_preview_options: { is_disabled: true } },
-  ),
-);
+  );
+});
 
 bot.command("deadlines", async (ctx) => {
+  if (!(await acceptHere(ctx))) return;
   try {
     const inGroup = String(ctx.chat.id) === CHAT_ID;
     const text = renderList(await fetchTasks(), Date.now(), inGroup);
@@ -668,6 +792,35 @@ bot.command("deadlines", async (ctx) => {
     console.error(err);
     await ctx.reply("Не получилось достучаться до LMS, попробуй позже.");
   }
+});
+
+// Optional welcome (WELCOME_TEXT, see README). Posted with the plain API so
+// the deadlines-topic transformer does not move it. The join and leave lines
+// are removed, the same way the "pinned a message" line is.
+async function deleteService(ctx, label) {
+  await ctx.deleteMessage().catch((err) => console.error(`delete ${label} failed:`, err.description ?? err.message));
+}
+
+bot.on("message:new_chat_members", async (ctx) => {
+  if (!WELCOME_TEXT || String(ctx.chat.id) !== CHAT_ID) return;
+  const text = welcomeMessage(ctx.msg.new_chat_members, WELCOME_TEXT);
+  if (text) {
+    try {
+      await direct.sendMessage(CHAT_ID, text, {
+        ...HTML_TEXT,
+        ...(WELCOME_THREAD_ID && { message_thread_id: Number(WELCOME_THREAD_ID) }),
+      });
+    } catch (err) {
+      console.error("welcome failed:", err.description ?? err.message);
+      return;
+    }
+  }
+  await deleteService(ctx, "join notice");
+});
+
+bot.on("message:left_chat_member", async (ctx) => {
+  if (!WELCOME_TEXT || String(ctx.chat.id) !== CHAT_ID) return;
+  await deleteService(ctx, "leave notice");
 });
 
 bot.command("chatid", (ctx) =>
@@ -854,21 +1007,25 @@ const FEED_FILE = `${DATA_DIR}/deadlines.ics`;
 
 function serve() {
   const page = subscribePage(FEED_URL);
+  const feedHeaders = {
+    "content-type": "text/calendar; charset=utf-8",
+    "cache-control": FEED_TOKEN ? "private, max-age=300" : "public, max-age=300",
+  };
   Bun.serve({
     port: Number(process.env.PORT || 3000),
     fetch(req) {
-      const { pathname } = new URL(req.url);
-      if (pathname === "/deadlines.ics") {
+      const url = new URL(req.url);
+      const route = calendarRoute(url.pathname, url.searchParams.get("token"), FEED_TOKEN);
+      if (route === "feed") {
         if (!existsSync(FEED_FILE)) return new Response("Календарь ещё собирается, попробуй через минуту", { status: 503 });
-        return new Response(Bun.file(FEED_FILE), {
-          headers: { "content-type": "text/calendar; charset=utf-8", "cache-control": "public, max-age=300" },
-        });
+        return new Response(Bun.file(FEED_FILE), { headers: feedHeaders });
       }
-      if (pathname === "/") return new Response(page, { headers: { "content-type": "text/html; charset=utf-8" } });
+      if (route === "page") return new Response(page, { headers: { "content-type": "text/html; charset=utf-8" } });
       return new Response("Not found", { status: 404 });
     },
   });
-  console.log(`calendar feed at ${FEED_URL}`);
+  // The token is the secret. Leave it out of the logs.
+  console.log(FEED_TOKEN ? "calendar feed on (secret link)" : `calendar feed at ${FEED_URL}`);
 }
 
 async function loop() {
@@ -882,6 +1039,7 @@ async function loop() {
 
 await bot.api.setMyCommands([
   { command: "deadlines", description: "Ближайшие дедлайны" },
+  { command: "remind", description: "Напоминания о дедлайнах в личку" },
   ...(SUMMARY ? [{ command: "summary", description: "Что было в чате" }] : []),
   { command: "help", description: "Что умеет бот" },
 ]);

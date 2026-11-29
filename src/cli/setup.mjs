@@ -5,6 +5,7 @@ import * as p from "@clack/prompts";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { Api, GrammyError } from "grammy";
 import { repoUrl, showDeployGuide } from "./deploy.mjs";
+import { feedPaths, newFeedToken } from "../lib/feed.mjs";
 
 const ENV_FILE = ".env";
 const DEPLOY_ENV_FILE = "deploy.env";
@@ -19,6 +20,8 @@ const group = await setupGroup(api, bot);
 const options = await setupOptions();
 const schedule = await setupSchedule(api, group);
 const feed = await setupFeed();
+const welcome = await setupWelcome();
+const calendarPage = feed.PUBLIC_URL ? `${feed.PUBLIC_URL}${feed.FEED_TOKEN ? feedPaths(feed.FEED_TOKEN).page : ""}` : "";
 
 const values = {
   BOT_TOKEN: api.token,
@@ -28,6 +31,7 @@ const values = {
   ...options,
   ...schedule,
   ...feed,
+  ...welcome,
 };
 writeEnv(ENV_FILE, { ...current, ...values, CU_COOKIE: undefined });
 writeEnv(DEPLOY_ENV_FILE, { ...values, CU_COOKIE: readFileSync(`${DATA_DIR}/cookie.txt`, "utf8").trim() });
@@ -36,6 +40,7 @@ p.log.warn(
   [
     `В ${DEPLOY_ENV_FILE} лежит сессия LMS (${student}): с ней можно зайти в твой аккаунт.`,
     schedule.SCHEDULE_ICS_URL && "Там же ссылка на твой календарь: по ней видно все его события.",
+    feed.PUBLIC_URL && feed.FEED_TOKEN && "Там же секрет календаря дедлайнов: по ссылке с ним видны задания и ссылки на LMS.",
     "Не коммить файл и никому его не отправляй.",
   ]
     .filter(Boolean)
@@ -43,14 +48,23 @@ p.log.warn(
 );
 
 p.log.step("Шаг 5 из 5 · запуск");
-if (!(await showDeployGuide({ repo: repoUrl(), bot: bot.username, publicUrl: feed.PUBLIC_URL }))) stop();
+if (
+  !(await showDeployGuide({
+    repo: repoUrl(),
+    bot: bot.username,
+    publicUrl: feed.PUBLIC_URL,
+    feedPath: feed.FEED_TOKEN ? feedPaths(feed.FEED_TOKEN).page : "/",
+  }))
+)
+  stop();
 
 p.outro(
   [
     "После запуска бот молча запомнит текущие задания и дальше будет писать только о новых и о дедлайнах.",
     schedule.SCHEDULE_ICS_URL &&
       `В тему расписания бот сразу пришлёт пары на сегодня (если уже больше ${schedule.SCHEDULE_TIME}), дальше — каждый день.`,
-    feed.PUBLIC_URL && `Страница с подпиской на календарь: ${feed.PUBLIC_URL}`,
+    calendarPage && `Страница с подпиской на календарь: ${calendarPage}`,
+    welcome.WELCOME_TEXT && "Новых участников бот поприветствует и уберёт служебное сообщение о входе.",
     `Проверить: отправь /deadlines в группе. Если сессия LMS истечёт, бот напишет тебе в личку.`,
   ]
     .filter(Boolean)
@@ -429,13 +443,14 @@ async function setupFeed() {
       initialValue: Boolean(current.PUBLIC_URL),
     }),
   );
-  if (!want) return { PUBLIC_URL: "" };
+  if (!want) return { PUBLIC_URL: "", FEED_TOKEN: current.FEED_TOKEN || "" };
   p.note(
     [
       "Бот будет отдавать календарь по HTTPS с порта 3000. Нужен домен на сервере,",
       "где работает бот, например cal.example.com. В Coolify, Dokploy и похожих",
       "панелях его указывают в настройках приложения, остальное покажу на шаге запуска.",
-      "Календарь публичный: по ссылке видны названия заданий и курсов.",
+      "Ссылка на календарь содержит секрет: без него задания и ссылки на LMS не видны.",
+      "Не публикуй её вне группы.",
     ].join("\n"),
     "Календарь дедлайнов",
   );
@@ -447,7 +462,53 @@ async function setupFeed() {
       validate: (v) => (/^https?:\/\/[^\s/]+\/?$/.test(v?.trim() ?? "") ? undefined : "Нужен адрес вида https://cal.example.com"),
     }),
   );
-  return { PUBLIC_URL: url.trim().replace(/\/+$/, "") };
+  const PUBLIC_URL = url.trim().replace(/\/+$/, "");
+  const FEED_TOKEN = current.FEED_TOKEN || newFeedToken();
+  if (!current.FEED_TOKEN && current.PUBLIC_URL) {
+    p.log.warn("Прежняя ссылка /deadlines.ics перестанет открываться. Подпиши календарь заново по секретной ссылке.");
+  }
+  return { PUBLIC_URL, FEED_TOKEN };
+}
+
+// Off unless the owner writes a text. The id of the topic is optional:
+// empty means the general chat.
+async function setupWelcome() {
+  const want = await ask(
+    p.confirm({
+      message: "Приветствовать новых участников и писать правила группы?",
+      initialValue: Boolean(current.WELCOME_TEXT),
+    }),
+  );
+  if (!want) return { WELCOME_TEXT: "", WELCOME_THREAD_ID: "" };
+  p.note(
+    [
+      "Бот напишет этот текст, когда в группу кто-то войдёт, и уберёт",
+      "служебные сообщения «вошёл» и «вышел».",
+      "{names} подставит имена. \\n в тексте — новая строка.",
+      "Пустой id темы — общий чат.",
+    ].join("\n"),
+    "Приветствие",
+  );
+  const WELCOME_TEXT = await ask(
+    p.text({
+      message: "Текст приветствия",
+      initialValue: current.WELCOME_TEXT,
+      validate: (v) => {
+        const text = v?.trim() ?? "";
+        if (!text) return "Нужен текст";
+        if (text.length > 3500) return "Слишком длинный текст, лимит Telegram около 4000 символов";
+      },
+    }),
+  );
+  const WELCOME_THREAD_ID = await ask(
+    p.text({
+      message: "id темы для приветствия, или пусто для общего чата",
+      initialValue: current.WELCOME_THREAD_ID || "",
+      placeholder: "пусто",
+      validate: (v) => (!v?.trim() || /^\d+$/.test(v.trim()) ? undefined : "Нужно число или пусто"),
+    }),
+  );
+  return { WELCOME_TEXT: WELCOME_TEXT.trim(), WELCOME_THREAD_ID: WELCOME_THREAD_ID.trim() };
 }
 
 // --- helpers -----------------------------------------------------------------
