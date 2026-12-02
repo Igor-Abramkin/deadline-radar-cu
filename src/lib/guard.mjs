@@ -1,4 +1,20 @@
-const OWN_COMMANDS = new Set(["start", "help", "deadlines", "summary", "chatid", "session", "remind"]);
+const OWN_COMMANDS = new Set([
+  "start",
+  "help",
+  "deadlines",
+  "summary",
+  "chatid",
+  "session",
+  "remind",
+  "raffle",
+  "draw",
+  "cancelraffle",
+  "raffle_participants",
+]);
+
+// Raffle commands only make sense in the configured group. The handler
+// checks the admin there. No cooldown: drawing right after starting is normal.
+const GROUP_ONLY = new Set(["raffle", "draw", "cancelraffle", "raffle_participants"]);
 
 // Decides what to do with an incoming command: `remove` deletes the message,
 // `run` lets the handler answer. Mutates `lastRun` (key → timestamp).
@@ -9,7 +25,9 @@ const OWN_COMMANDS = new Set(["start", "help", "deadlines", "summary", "chatid",
 // carries the LMS cookie. The owner has no cooldown and doesn't use up anyone
 // else's; /chatid and /session are owner-only. /summary and /remind always
 // run: each answers one person in private, and /summary keeps a limit of its
-// own, counted only when a summary is really written.
+// own, counted only when a summary is really written. /raffle, /draw,
+// /cancelraffle and /raffle_participants run only in the configured group
+// and have no cooldown. The handler checks that the sender is an admin.
 //
 // In any other group the bot does nothing. In a private chat /deadlines,
 // /help and /remind still reach the handler, which checks group membership.
@@ -25,6 +43,7 @@ export function guardCommand(msg, lastRun, cfg) {
   const inGroup = Boolean(cfg.chatId) && String(msg.chatId) === cfg.chatId;
   const isPrivate = msg.chatType === "private";
   const isOwner = String(msg.userId) === cfg.ownerId;
+  if (GROUP_ONLY.has(command)) return { command, remove: inGroup, run: inGroup };
   if (!inGroup && !isPrivate) {
     if (!cfg.chatId) return { command, remove: false, run: true };
     if (command === "chatid" && isOwner) return { command, remove: false, run: true };
