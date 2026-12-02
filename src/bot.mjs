@@ -21,6 +21,22 @@ import { cachedResult, failedCaption, inlineCaption, inputMedia, pendingCaption,
 import { queue } from "./lib/queue.mjs";
 import { openLog, toEntry, topicOf } from "./lib/chatlog.mjs";
 import { buildTranscript, countMessages, parseWindow, renderSummary, splitMessage, summarize, windowLabel, windowSpec } from "./lib/summary.mjs";
+import {
+  RAFFLE_EDIT_GAP_MS,
+  RAFFLE_HELP,
+  classifyPending,
+  editDelay,
+  formatParticipantList,
+  formatRaffle,
+  formatWinners,
+  parseRaffle,
+  pickWinners,
+  raffleErrorText,
+  raffleKeyboard,
+  raffleReply,
+  timeoutDelay,
+} from "./lib/raffle.mjs";
+import { openRaffles } from "./lib/raffle-store.mjs";
 
 const { BOT_TOKEN, CHAT_ID, OWNER_ID, THREAD_ID, SCHEDULE_ICS_URL, SCHEDULE_THREAD_ID, VIDEO_THREAD_ID } = process.env;
 if (!BOT_TOKEN) throw new Error("BOT_TOKEN is not set in .env");
@@ -51,6 +67,7 @@ const SCHEDULE_EXCLUDE = process.env.SCHEDULE_EXCLUDE ? new RegExp(process.env.S
 const SCHEDULE_SIGNUP = process.env.SCHEDULE_SIGNUP ? new RegExp(process.env.SCHEDULE_SIGNUP, "i") : null;
 const SUMMARY = Boolean(process.env.OPENROUTER_API_KEY && CHAT_ID);
 const REMIND_FILE = `${DATA_DIR}/reminders.json`;
+const raffles = openRaffles(`${DATA_DIR}/raffles.sqlite`);
 const dmReminders = loadReminders(REMIND_FILE);
 const SUMMARY_MODEL = process.env.SUMMARY_MODEL || "anthropic/claude-haiku-5.5";
 const SUMMARY_COOLDOWN_SEC = Number(process.env.SUMMARY_COOLDOWN_SEC || 10_800);
@@ -746,6 +763,340 @@ async function sendDmReminders(text) {
 
 bot.command("remind", (ctx) => applyRemind(ctx, parseRemind(ctx.match)));
 
+// Raffles stay in the topic where the admin typed the command. `direct` skips
+// the transformer above, which would otherwise move every group send into the
+// deadlines topic. The end time is a row in raffles.sqlite: on boot the timer
+// is armed again, and a minute loop draws anything whose time passed while
+// the process was down.
+const ADMIN_STATUS = new Set(["creator", "administrator"]);
+// Messages sent "as the group" come from Telegram's anonymous-admin bot.
+const ANONYMOUS_ADMIN_ID = 1087968824;
+const raffleTimers = new Map();
+const refreshTimers = new Map();
+const refreshedAt = new Map();
+const settling = new Map();
+
+function topicId(msg) {
+  return msg?.is_topic_message ? msg.message_thread_id : null;
+}
+
+function sayInTopic(chatId, threadId, text, extra = {}) {
+  return direct.sendMessage(chatId, text, {
+    ...HTML_TEXT,
+    ...(threadId && { message_thread_id: threadId }),
+    ...extra,
+  });
+}
+
+function clearRaffleTimer(id) {
+  const timer = raffleTimers.get(id);
+  if (timer) clearTimeout(timer);
+  raffleTimers.delete(id);
+}
+
+function writeDenied(err) {
+  const reason = `${err?.error_code ?? ""} ${err?.description ?? err?.message ?? ""}`;
+  return /not enough rights|CHAT_WRITE_FORBIDDEN|have no rights|need administrator|TOPIC_CLOSED|message thread not found/i.test(reason);
+}
+
+async function isChatAdmin(ctx) {
+  if (ctx.from?.id === ANONYMOUS_ADMIN_ID) return true;
+  if (ctx.msg?.sender_chat?.id === ctx.chat.id) return true;
+  try {
+    const member = await bot.api.getChatMember(ctx.chat.id, ctx.from.id);
+    return ADMIN_STATUS.has(member.status);
+  } catch (err) {
+    const reason = err.description ?? err.message ?? "";
+    if (err.error_code === 403 || /not enough rights|CHAT_ADMIN_REQUIRED/i.test(reason)) return "forbidden";
+    console.error(new Date().toISOString(), "raffle admin check:", reason);
+    return false;
+  }
+}
+
+async function adminOnly(ctx) {
+  const verdict = await isChatAdmin(ctx);
+  if (verdict === true) return true;
+  const text =
+    verdict === "forbidden"
+      ? "Не вижу администраторов чата: боту нужно право администратора."
+      : "Розыгрыш могут запускать только администраторы чата.";
+  const thread = topicId(ctx.msg);
+  const msg = await sayInTopic(ctx.chat.id, thread, text).catch(() => null);
+  if (msg) setTimeout(() => direct.deleteMessage(ctx.chat.id, msg.message_id).catch(() => {}), 60_000);
+  else await direct.sendMessage(ctx.from.id, text, HTML_TEXT).catch(() => {});
+  return false;
+}
+
+async function announceRaffle(result) {
+  const { raffle, winners, participants } = result;
+  if (raffle.messageId) {
+    await direct
+      .editMessageText(raffle.chatId, raffle.messageId, formatRaffle(raffle, participants.length), {
+        ...HTML_TEXT,
+        reply_markup: { inline_keyboard: [] },
+      })
+      .catch((err) => {
+        const reason = err.description ?? err.message ?? "";
+        if (!/message is not modified|message to edit not found|MESSAGE_ID_INVALID/i.test(reason)) {
+          console.error(new Date().toISOString(), "raffle edit:", reason);
+        }
+      });
+  }
+  await sayInTopic(raffle.chatId, raffle.threadId, formatWinners(raffle, winners, participants.length), {
+    ...(raffle.messageId && {
+      reply_parameters: { message_id: raffle.messageId, allow_sending_without_reply: true },
+    }),
+  });
+}
+
+// One draw per raffle. A second call waits for the first and gets the same
+// winners, so a timer and /draw cannot announce two different results.
+function settleRaffle(id) {
+  const existing = settling.get(id);
+  if (existing) return existing;
+  const job = (async () => {
+    clearRaffleTimer(id);
+    const result = raffles.finish(id, Date.now(), pickWinners);
+    if (!result || result.raffle.status !== "drawn" || result.raffle.announced) return result;
+    await announceRaffle(result);
+    raffles.markAnnounced(id);
+    console.log(new Date().toISOString(), `raffle ${id}: ${result.winners.length} of ${result.participants.length}`);
+    return { ...result, raffle: { ...result.raffle, announced: true } };
+  })().catch((err) => {
+    console.error(new Date().toISOString(), `raffle ${id}:`, err.description ?? err.message);
+    return null;
+  });
+  settling.set(id, job);
+  job.finally(() => settling.delete(id));
+  return job;
+}
+
+function armRaffle(raffle, now = Date.now()) {
+  clearRaffleTimer(raffle.id);
+  if (!raffle || raffle.status !== "open" || raffle.endsAt == null) return;
+  const remaining = raffle.endsAt - now;
+  if (remaining <= 0) {
+    settleRaffle(raffle.id);
+    return;
+  }
+  const delay = timeoutDelay(raffle.endsAt, now);
+  const timer = setTimeout(() => {
+    raffleTimers.delete(raffle.id);
+    const current = raffles.get(raffle.id);
+    if (current) armRaffle(current);
+  }, delay);
+  raffleTimers.set(raffle.id, timer);
+}
+
+function scheduleRaffleRefresh(id) {
+  if (refreshTimers.has(id)) return;
+  const wait = editDelay(refreshedAt.get(id) ?? 0, Date.now(), RAFFLE_EDIT_GAP_MS);
+  const timer = setTimeout(async () => {
+    refreshTimers.delete(id);
+    refreshedAt.set(id, Date.now());
+    const raffle = raffles.get(id);
+    if (!raffle || raffle.status !== "open" || !raffle.messageId) return;
+    try {
+      await direct.editMessageText(raffle.chatId, raffle.messageId, formatRaffle(raffle, raffles.count(id)), {
+        ...HTML_TEXT,
+        reply_markup: raffleKeyboard(id),
+      });
+    } catch (err) {
+      const reason = err.description ?? err.message ?? "";
+      if (/message is not modified|message to edit not found|MESSAGE_ID_INVALID/i.test(reason)) return;
+      console.error(new Date().toISOString(), "raffle count:", reason);
+    }
+  }, wait);
+  refreshTimers.set(id, timer);
+}
+
+function raffleTarget(ctx) {
+  const reply = raffleReply(ctx.msg);
+  if (!reply) return { raffle: raffles.latestOpen(ctx.chat.id), replied: false };
+  return { raffle: raffles.findByMessage(ctx.chat.id, reply.message_id), replied: true };
+}
+
+async function startRaffle(ctx) {
+  if (String(ctx.chat.id) !== String(CHAT_ID)) return;
+  if (!(await adminOnly(ctx))) return;
+  const parsed = parseRaffle(ctx.match);
+  const thread = topicId(ctx.msg);
+  if (!parsed.ok) {
+    await sayInTopic(ctx.chat.id, thread, raffleErrorText(parsed.error)).catch((err) =>
+      console.error("raffle usage:", err.description ?? err.message),
+    );
+    return;
+  }
+  const created = raffles.create({
+    chatId: ctx.chat.id,
+    threadId: thread,
+    prize: parsed.prize,
+    winnerCount: parsed.winnerCount,
+    createdBy: ctx.from.id,
+    endsAt: parsed.endsAt,
+    now: Date.now(),
+  });
+  try {
+    const msg = await sayInTopic(ctx.chat.id, thread, formatRaffle(created, 0), { reply_markup: raffleKeyboard(created.id) });
+    const stored = raffles.setMessage(created.id, msg.message_id);
+    if (stored.endsAt) armRaffle(stored);
+  } catch (err) {
+    raffles.drop(created.id);
+    const reason = err.description ?? err.message ?? "";
+    console.error(new Date().toISOString(), "raffle post:", reason);
+    const text = writeDenied(err)
+      ? "Не получилось отправить розыгрыш: у бота нет права писать в эту тему."
+      : "Не получилось отправить розыгрыш, попробуй ещё раз.";
+    const told = await sayInTopic(ctx.chat.id, thread, text).catch(() => null);
+    if (!told) await direct.sendMessage(ctx.from.id, text, HTML_TEXT).catch(() => {});
+  }
+}
+
+async function drawRaffle(ctx) {
+  if (String(ctx.chat.id) !== String(CHAT_ID)) return;
+  if (!(await adminOnly(ctx))) return;
+  const thread = topicId(ctx.msg);
+  const { raffle, replied } = raffleTarget(ctx);
+  if (!raffle) {
+    const text = replied
+      ? "Это не сообщение розыгрыша. Ответь на него или напиши /draw без ответа."
+      : "Сейчас нет открытого розыгрыша.";
+    await sayInTopic(ctx.chat.id, thread, text).catch(() => {});
+    return;
+  }
+  if (raffle.status === "cancelled") {
+    await sayInTopic(ctx.chat.id, thread, "Этот розыгрыш отменён.").catch(() => {});
+    return;
+  }
+  if (raffle.status === "drawn" && raffle.announced) {
+    await sayInTopic(ctx.chat.id, thread, "Итог этого розыгрыша уже подведён.").catch(() => {});
+    return;
+  }
+  const result = await settleRaffle(raffle.id);
+  if (result?.raffle?.status === "cancelled") {
+    await sayInTopic(ctx.chat.id, thread, "Этот розыгрыш отменён.").catch(() => {});
+    return;
+  }
+  if (!result?.raffle?.announced) {
+    await sayInTopic(ctx.chat.id, thread, "Не получилось отправить итог. Попробую ещё раз сам.").catch(() => {});
+    return;
+  }
+  if (String(thread ?? "") !== String(raffle.threadId ?? "")) {
+    await sayInTopic(ctx.chat.id, thread, "Итог опубликован у сообщения розыгрыша.").catch(() => {});
+  }
+}
+
+async function cancelRaffle(ctx) {
+  if (String(ctx.chat.id) !== String(CHAT_ID)) return;
+  if (!(await adminOnly(ctx))) return;
+  const thread = topicId(ctx.msg);
+  const { raffle, replied } = raffleTarget(ctx);
+  if (!raffle || raffle.status !== "open") {
+    const text = !raffle
+      ? replied
+        ? "Это не сообщение розыгрыша."
+        : "Сейчас нет открытого розыгрыша."
+      : raffle.status === "cancelled"
+        ? "Этот розыгрыш уже отменён."
+        : "Итог этого розыгрыша уже подведён.";
+    await sayInTopic(ctx.chat.id, thread, text).catch(() => {});
+    return;
+  }
+  clearRaffleTimer(raffle.id);
+  const cancelled = raffles.cancel(raffle.id);
+  if (!cancelled) {
+    await sayInTopic(ctx.chat.id, thread, "Этот розыгрыш уже закрыт.").catch(() => {});
+    return;
+  }
+  if (cancelled.messageId) {
+    await direct
+      .editMessageText(cancelled.chatId, cancelled.messageId, formatRaffle(cancelled, raffles.count(cancelled.id)), {
+        ...HTML_TEXT,
+        reply_markup: { inline_keyboard: [] },
+      })
+      .catch((err) => console.error("raffle cancel edit:", err.description ?? err.message));
+  }
+  const text = `Розыгрыш «${escape(cancelled.prize)}» отменён.`;
+  await sayInTopic(cancelled.chatId, cancelled.threadId, text).catch((err) =>
+    console.error("raffle cancel:", err.description ?? err.message),
+  );
+  if (String(thread ?? "") !== String(cancelled.threadId ?? "")) {
+    await sayInTopic(ctx.chat.id, thread, text).catch(() => {});
+  }
+}
+
+async function listRaffleParticipants(ctx) {
+  if (String(ctx.chat.id) !== String(CHAT_ID)) return;
+  if (!(await adminOnly(ctx))) return;
+  const thread = topicId(ctx.msg);
+  const reply = raffleReply(ctx.msg);
+  const raffle = reply ? raffles.findByMessage(ctx.chat.id, reply.message_id) : raffles.latestRelevant(ctx.chat.id);
+  if (!raffle) {
+    await sayInTopic(ctx.chat.id, thread, reply ? "Это не сообщение розыгрыша." : "В этом чате ещё не было розыгрышей.").catch(() => {});
+    return;
+  }
+  const text = formatParticipantList(raffle, raffles.participants(raffle.id));
+  for (const part of splitMessage(text)) {
+    await sayInTopic(ctx.chat.id, thread, part);
+  }
+}
+
+bot.command("raffle", (ctx) => startRaffle(ctx));
+bot.command("draw", (ctx) => drawRaffle(ctx));
+bot.command("cancelraffle", (ctx) => cancelRaffle(ctx));
+bot.command("raffle_participants", (ctx) => listRaffleParticipants(ctx));
+
+bot.callbackQuery(/^raffle:join:(\d+)$/, async (ctx) => {
+  const id = Number(ctx.match[1]);
+  try {
+    if (ctx.from.is_bot) {
+      await ctx.answerCallbackQuery({ text: "Боты не участвуют" });
+      return;
+    }
+    const raffle = raffles.get(id);
+    if (!raffle) {
+      await ctx.answerCallbackQuery({ text: "Этот розыгрыш уже закончился" });
+      return;
+    }
+    if (String(raffle.chatId) !== String(ctx.chat?.id ?? "")) {
+      await ctx.answerCallbackQuery({ text: "Эта кнопка не из этого чата" });
+      return;
+    }
+    const outcome = raffles.join(
+      id,
+      {
+        userId: ctx.from.id,
+        username: ctx.from.username ?? null,
+        firstName: ctx.from.first_name ?? "",
+        lastName: ctx.from.last_name ?? null,
+      },
+      Date.now(),
+    );
+    const text =
+      outcome === "joined" ? "Ты в списке" : outcome === "already" ? "Ты уже участвуешь" : "Этот розыгрыш уже закончился";
+    await ctx.answerCallbackQuery({ text });
+    if (outcome === "joined") scheduleRaffleRefresh(id);
+  } catch (err) {
+    console.error(new Date().toISOString(), "raffle join:", err.description ?? err.message);
+    await ctx.answerCallbackQuery({ text: "Не получилось записать тебя, попробуй ещё раз" }).catch(() => {});
+  }
+});
+
+async function raffleSweep() {
+  const now = Date.now();
+  const plan = classifyPending(raffles.listPending(), now);
+  for (const raffle of [...plan.due, ...plan.unannounced]) await settleRaffle(raffle.id);
+  for (const raffle of plan.waiting) {
+    if (!raffleTimers.has(raffle.id)) armRaffle(raffle, now);
+  }
+}
+
+function raffleLoop() {
+  raffleSweep()
+    .catch((err) => console.error(new Date().toISOString(), "raffle:", err.description ?? err.message))
+    .finally(() => setTimeout(raffleLoop, 60_000));
+}
+
 // The "open the bot" button leads here. `remind` opts in to private reminders.
 bot.command("start", (ctx, next) => {
   if (ctx.chat.type === "private" && ctx.match.trim() === "remind") return applyRemind(ctx, "on");
@@ -764,6 +1115,8 @@ bot.command(["start", "help"], async (ctx) => {
       "",
       `/deadlines — сводка на ${LIST_DAYS} дней. Пиши в любой теме: команда удалится, а сводка придёт сюда (не чаще раза в час).`,
       "/remind on — те же напоминания в личку. /remind off — выключить.",
+      "",
+      ...RAFFLE_HELP,
       ...(SCHEDULE_ICS_URL
         ? ["", `В теме расписания каждый день в ${SCHEDULE_TIME} пишу, какие сегодня пары, и сообщаю, если пару перенесли или отменили.`]
         : []),
@@ -1037,15 +1390,33 @@ async function loop() {
   setTimeout(loop, POLL_MINUTES * 60_000);
 }
 
-await bot.api.setMyCommands([
+const commands = [
   { command: "deadlines", description: "Ближайшие дедлайны" },
   { command: "remind", description: "Напоминания о дедлайнах в личку" },
   ...(SUMMARY ? [{ command: "summary", description: "Что было в чате" }] : []),
   { command: "help", description: "Что умеет бот" },
-]);
+];
+await bot.api.setMyCommands(commands);
+// Chat-administrator scope replaces the default list for admins of this group,
+// so the everyday commands have to be repeated here.
+if (CHAT_ID) {
+  await bot.api
+    .setMyCommands(
+      [
+        ...commands,
+        { command: "raffle", description: "Розыгрыш: /raffle приз | winners=2 | ends=2h" },
+        { command: "draw", description: "Подвести итог розыгрыша" },
+        { command: "cancelraffle", description: "Отменить розыгрыш" },
+        { command: "raffle_participants", description: "Кто участвует в розыгрыше" },
+      ],
+      { scope: { type: "chat_administrators", chat_id: Number(CHAT_ID) } },
+    )
+    .catch((err) => console.error("raffle commands:", err.description ?? err.message));
+}
 if (!CHAT_ID) console.warn("CHAT_ID is not set: add the bot to the group, send /chatid, put the id in .env");
 if (PUBLIC_URL) serve();
 loop();
+if (CHAT_ID) raffleLoop();
 if (CONTEST_URL && CHAT_ID) contestLoop();
 if (SCHEDULE_ICS_URL && CHAT_ID) scheduleLoop();
 if (VIDEO_THREAD_ID && CHAT_ID) {

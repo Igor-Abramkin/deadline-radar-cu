@@ -88,6 +88,22 @@ test("remind always runs, in the group and in a private chat", () => {
   assert.deepEqual(guardCommand(dm("/remind", 1), last, cfg), { command: "remind", remove: false, run: true });
 });
 
+test("raffle commands run only in the configured group, with no cooldown", () => {
+  const last = new Map();
+  for (const command of ["/raffle AirPods | winners=2 | ends=2h", "/draw", "/cancelraffle", "/raffle_participants"]) {
+    assert.deepEqual(guardCommand(group(command, 7, 0), last, cfg), {
+      command: command.slice(1).split(" ")[0],
+      remove: true,
+      run: true,
+    });
+    assert.equal(guardCommand({ ...group(command, 7, 1), userId: 2 }, last, cfg).run, true);
+  }
+  assert.deepEqual(guardCommand(dm("/raffle AirPods", 42), new Map(), cfg), { command: "raffle", remove: false, run: false });
+  assert.deepEqual(guardCommand(other("/draw"), new Map(), cfg), { command: "draw", remove: false, run: false });
+  assert.equal(guardCommand(group("/draw@other_bot", 7), new Map(), cfg), null);
+  assert.equal(guardCommand(group("/raffle@radar_bot приз", 9), new Map(), cfg).run, true);
+});
+
 test("with no configured group, commands still run", () => {
   const open = { ...cfg, chatId: "" };
   assert.equal(guardCommand(other("/deadlines"), new Map(), open).run, true);
